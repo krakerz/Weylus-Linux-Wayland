@@ -9,76 +9,73 @@ on:
 permissions:
   contents: read
 
-env:
-  CARGO_PROFILE_DEV_DEBUG: "0"
-
 jobs:
-  build-linux:
+  # Looks for a successful PR check run from this repo that built exactly this
+  # tree. Found → release reuses its artifacts; not found → build below.
+  find-build:
     runs-on: ubuntu-latest
-    # Newest libraries; the floor job below covers the oldest supported distro.
-    container: archlinux:latest
-    steps:
-      - name: Install dependencies
-        run: >
-          pacman -Syu --noconfirm --needed
-          base-devel git rust ffmpeg libva dbus gstreamer gst-plugins-base-libs
-          wayland wayland-protocols libxkbcommon webkit2gtk-4.1 nodejs npm
-      - uses: actions/checkout@v7
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: pr-check
-      - name: Install web dependencies
-        run: npm ci
-      - name: Check formatting
-        run: cargo fmt -- --check
-      - name: Clippy
-        run: cargo clippy --release --locked --all-targets -- -D warnings
-      - name: Build
-        run: cargo build --release --locked
-      - name: Test
-        run: cargo test --release --locked -- --nocapture
-
-  floor-ubuntu-2404:
-    runs-on: ubuntu-latest
-    container: ubuntu:24.04
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tree: ${{ steps.tree.outputs.tree }}
+      run-id: ${{ steps.lookup.outputs.run-id }}
     steps:
       - uses: actions/checkout@v7
-      - name: Build and test against Ubuntu 24.04 packages with the MSRV toolchain
-        run: bash ci/floor-ubuntu-24.04.sh
-
-  package:
-    runs-on: ubuntu-latest
-    # Oldest supported distro: the assets need glibc 2.39 or newer.
-    container: ubuntu:24.04
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install build dependencies
+      - id: tree
+        run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+      - id: lookup
+        name: Find a reusable PR build
+        if: github.event_name == 'push'   # workflow_dispatch always builds
+        continue-on-error: true           # any API trouble → fall back to building
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TREE: ${{ steps.tree.outputs.tree }}
+          NEEDED: build-linux             # space-separated artifact prefixes the release needs
         run: |
-          bash ci/package-linux.sh deps
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - uses: Swatinem/rust-cache@v2
-      - name: Install cargo-about
-        # Same version as CARGO_ABOUT_VERSION in ci/package-linux.sh; rust-cache keeps ~/.cargo/bin.
-        run: cargo about --version 2>/dev/null | grep -q " 0.9.3$" || cargo install --locked --features cli cargo-about@0.9.3
-      - name: Cache static FFmpeg
-        uses: actions/cache@v6
-        with:
-          path: /opt/weylus-ffmpeg
-          key: ffmpeg-ubuntu2404-${{ hashFiles('ci/build-ffmpeg.sh') }}
-      - name: Build tar.gz and AppImage
-        run: bash ci/package-linux.sh build
-      - uses: actions/upload-artifact@v7
-        with:
-          name: weylus-linux
-          path: dist/
-          if-no-files-found: error
+          repo="repos/$GITHUB_REPOSITORY"
+          first="${NEEDED%% *}"
+          # Same-repo runs only: a fork PR's run lives in this repo but runs the
+          # fork's workflow file, so it could upload any artifact name.
+          runs=$(gh api "$repo/actions/artifacts?name=$first-$TREE&per_page=100" --jq \
+            '[.artifacts[] | select(.expired == false and .workflow_run.head_repository_id == .workflow_run.repository_id) | .workflow_run.id] | unique | reverse | .[]')
+          for id in $runs; do
+            ok=$(gh api "$repo/actions/runs/$id" --jq \
+              '.event == "pull_request" and .conclusion == "success" and (.path | startswith(".github/workflows/pr-check.yml")) and .head_repository.full_name == .repository.full_name')
+            [ "$ok" = true ] || continue
+            have=$(gh api "$repo/actions/runs/$id/artifacts?per_page=100" --jq '[.artifacts[] | select(.expired == false) | .name]')
+            complete=true
+            for n in $NEEDED; do
+              jq -e --arg n "$n-$TREE" 'any(.[]; . == $n)' <<<"$have" >/dev/null || complete=false
+            done
+            if [ "$complete" = true ]; then
+              echo "::notice::Reusing build from run $id ($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id), tree $TREE"
+              echo "run-id=$id" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "::notice::No reusable PR build for tree $TREE; building"
+
+  build:
+    needs: find-build
+    if: needs.find-build.outputs.run-id == ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci-build.yml
+    with:
+      save-cache: true
 
   release:
-    if: github.ref == 'refs/heads/master'
-    needs: [ build-linux, floor-ubuntu-2404, package ]
+    needs: [ find-build, build ]
+    # runs when build succeeded, or was skipped because a PR build was found
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/master' && needs.find-build.result == 'success' &&
+          (needs.build.result == 'success' ||
+           (needs.build.result == 'skipped' && needs.find-build.outputs.run-id != '')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v7
         with: { fetch-depth: 0 }
@@ -107,10 +104,27 @@ jobs:
             echo "---"
             echo "[Full changelog](${{ github.server_url }}/${{ github.repository }}/blob/master/CHANGELOG.md)"
           } >> release-notes.md
-      - uses: actions/download-artifact@v8
+      - name: Download the PR build
+        if: steps.gate.outputs.released == 'false' && needs.find-build.outputs.run-id != ''
+        uses: actions/download-artifact@v8
         with:
-          name: weylus-linux
-          path: dist
+          name: build-linux-${{ needs.find-build.outputs.tree }}
+          path: artifact
+          run-id: ${{ needs.find-build.outputs.run-id }}
+          github-token: ${{ github.token }}
+      - name: Download this run's build
+        if: steps.gate.outputs.released == 'false' && needs.find-build.outputs.run-id == ''
+        uses: actions/download-artifact@v8
+        with:
+          name: build-linux-${{ needs.find-build.outputs.tree }}
+          path: artifact
+      - name: Unpack the assets
+        if: steps.gate.outputs.released == 'false'
+        run: |
+          mkdir dist
+          tar -xf artifact/build-linux.tar -C dist
+          test -f "dist/weylus-${{ steps.version.outputs.version }}-linux-x86_64.tar.gz"
+          test -f "dist/Weylus-${{ steps.version.outputs.number }}-x86_64.AppImage"
       # The in-app updater refuses unsigned assets, so an unsigned draft must never exist.
       - name: Sign release assets
         if: steps.gate.outputs.released == 'false'
