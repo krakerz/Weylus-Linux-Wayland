@@ -1,0 +1,170 @@
+name: CI build
+# Called by pr-check.yml (every PR push) and build.yml (fallback build and cache
+# warm-up on master): one definition, so a PR builds exactly what a release ships.
+on:
+  workflow_call:
+    inputs:
+      save-cache:
+        description: Save the dependency caches (master only; PRs never save)
+        type: boolean
+        default: false
+      upload:
+        description: Upload the unsigned release assets as build-linux-<tree>
+        type: boolean
+        default: true
+      skip-if-cached:
+        description: Probe the cache keys first and skip a build job on a hit (cache warm-up)
+        type: boolean
+        default: false
+
+env:
+  # Also part of rust-cache's key, so the probe jobs inherit it to match the build jobs.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  # Cache warm-up probes: one per cached build job, each checks the cache keys
+  # lookup-only. They install only what the keys depend on (the toolchain) and
+  # must use the same container and rust-cache inputs as the jobs below.
+  probe-linux:
+    if: inputs.skip-if-cached
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    outputs:
+      cache-hit: ${{ steps.cache.outputs.cache-hit }}
+    steps:
+      - name: Install what the cache key needs
+        run: pacman -Syu --noconfirm --needed rust git
+      - uses: actions/checkout@v7
+      - id: cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: pr-check
+          lookup-only: true
+          save-if: false
+
+  probe-package:
+    if: inputs.skip-if-cached
+    runs-on: ubuntu-latest
+    container: ubuntu:24.04
+    outputs:
+      cache-hit: ${{ steps.result.outputs.hit }}
+    steps:
+      # the toolchain as ci/package-linux.sh deps installs it
+      - name: Install what the cache keys need
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git curl ca-certificates
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+            sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v7
+      - id: rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: package
+          lookup-only: true
+          save-if: false
+      - id: ffmpeg
+        uses: actions/cache/restore@v6
+        with:
+          path: /opt/weylus-ffmpeg
+          key: ffmpeg-ubuntu2404-${{ hashFiles('ci/build-ffmpeg.sh') }}
+          lookup-only: true
+      # A hit needs both caches; a miss in either rebuilds (and saves) here.
+      - id: result
+        run: echo "hit=${{ steps.rust.outputs.cache-hit == 'true' && steps.ffmpeg.outputs.cache-hit == 'true' }}" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    needs: probe-linux
+    # runs when the probe is skipped (normal builds) or missed
+    if: ${{ !cancelled() && needs.probe-linux.outputs.cache-hit != 'true' }}
+    runs-on: ubuntu-latest
+    # Newest libraries; the floor job below covers the oldest supported distro.
+    container: archlinux:latest
+    steps:
+      - name: Install dependencies
+        run: >
+          pacman -Syu --noconfirm --needed
+          base-devel git rust ffmpeg libva dbus gstreamer gst-plugins-base-libs
+          wayland wayland-protocols libxkbcommon webkit2gtk-4.1 nodejs npm
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: pr-check
+          save-if: ${{ inputs.save-cache }}
+      - name: Install web dependencies
+        run: npm ci
+      - name: Check formatting
+        run: cargo fmt -- --check
+      - name: Clippy
+        run: cargo clippy --release --locked --all-targets -- -D warnings
+      - name: Build
+        run: cargo build --release --locked
+      - name: Test
+        run: cargo test --release --locked -- --nocapture
+
+  # Nothing cached, so a cache warm-up skips it.
+  floor-ubuntu-2404:
+    if: ${{ !inputs.skip-if-cached }}
+    runs-on: ubuntu-24.04 # pinned 2026-11; move when GitHub retires the image
+    container: ubuntu:24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and test against Ubuntu 24.04 packages with the MSRV toolchain
+        run: bash ci/floor-ubuntu-24.04.sh
+
+  package:
+    needs: probe-package
+    if: ${{ !cancelled() && needs.probe-package.outputs.cache-hit != 'true' }}
+    runs-on: ubuntu-latest
+    # Oldest supported distro: the assets need glibc 2.39 or newer.
+    container: ubuntu:24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install build dependencies
+        run: |
+          bash ci/package-linux.sh deps
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      # The explicit shared-key (= this job's id) is what the key was while it was
+      # implicit, and lets probe-package compute the same key.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: package
+          save-if: ${{ inputs.save-cache }}
+      - name: Install cargo-about
+        # Same version as CARGO_ABOUT_VERSION in ci/package-linux.sh; rust-cache keeps ~/.cargo/bin.
+        run: cargo about --version 2>/dev/null | grep -q " 0.9.3$" || cargo install --locked --features cli cargo-about@0.9.3
+      # Restore always, save only from master's builds (PRs never write caches).
+      - name: Cache static FFmpeg
+        id: ffmpeg
+        uses: actions/cache/restore@v6
+        with:
+          path: /opt/weylus-ffmpeg
+          key: ffmpeg-ubuntu2404-${{ hashFiles('ci/build-ffmpeg.sh') }}
+      - name: Build tar.gz and AppImage
+        run: bash ci/package-linux.sh build
+      - name: Save static FFmpeg cache
+        if: inputs.save-cache && steps.ffmpeg.outputs.cache-hit != 'true'
+        continue-on-error: true   # a failed cache save never fails the build
+        uses: actions/cache/save@v6
+        with:
+          path: /opt/weylus-ffmpeg
+          key: ffmpeg-ubuntu2404-${{ hashFiles('ci/build-ffmpeg.sh') }}
+
+      # Unsigned: signing needs RELEASE_SIGNING_KEY, which only build.yml's release
+      # job on master sees. One tar: artifact zips strip file modes, a tar keeps the
+      # AppImage's exec bit.
+      - name: Bundle the assets
+        id: bundle
+        if: inputs.upload
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+          tar -cf build-linux.tar -C dist .
+      - if: inputs.upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-linux-${{ steps.bundle.outputs.tree }}
+          path: build-linux.tar
+          retention-days: 7
+          if-no-files-found: error
