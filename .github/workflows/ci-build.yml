@@ -120,6 +120,12 @@ jobs:
     # Oldest supported distro: the assets need glibc 2.39 or newer.
     container: ubuntu:24.04
     steps:
+      # git before checkout: without it checkout fetches a tarball (no .git),
+      # and the bundle step can't compute the tree.
+      - name: Install git
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates
       - uses: actions/checkout@v7
       - name: Install build dependencies
         run: |
@@ -159,7 +165,8 @@ jobs:
         if: inputs.upload
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+          tree=$(git rev-parse 'HEAD^{tree}')   # fails the step if there's no repo
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
           tar -cf build-linux.tar -C dist .
       - if: inputs.upload
         uses: actions/upload-artifact@v7
